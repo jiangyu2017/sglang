@@ -534,6 +534,8 @@ class _PipelineStage:
         node_rank: int = 0,
         local_rank: int = 0,
         fast_ipc: bool = False,
+        ooo_bcast: bool = False,
+        num_buckets: int = 0,
     ):
         self.rank = rank
         self.device = device
@@ -551,6 +553,8 @@ class _PipelineStage:
         self.local_rank = local_rank
         self.fast_ipc = fast_ipc
         self.hierarchical = (intra_group is not None and inter_group is not None)
+        self.ooo_bcast = bool(ooo_bcast and self.hierarchical and self.fast_ipc)
+        self.num_buckets = num_buckets
 
         # Dedicated non-blocking CUDA streams for decoupled inter-node rail & intra-node NVLink stages
         self.inter_stream = torch.cuda.Stream(device=device) if self.hierarchical else None
@@ -566,6 +570,11 @@ class _PipelineStage:
         self.slot_available = [threading.Event() for _ in range(num_slots)]
         for event in self.slot_available:
             event.set()
+        self.slot_cond = threading.Condition()
+        self.slot_seq = [s for s in range(num_slots)]
+        self.inter_ready_lock = threading.Lock()
+        self.inter_ready: dict[int, dict[str, Any]] = {}
+        self.tasks_by_idx: dict[int, dict[str, Any]] = {}
 
         # Sequential apply: ensure in-order processing
         self.next_apply_idx = 0
@@ -595,6 +604,7 @@ class _PipelineStage:
 
     def submit(self, task: dict[str, Any]) -> None:
         """Submit a bucket task to the pipeline."""
+        self.tasks_by_idx[task["idx"]] = task
         self.fetch_queue.put(task)
 
     def wait(self) -> None:
@@ -614,6 +624,8 @@ class _PipelineStage:
     def cancel_and_wait(self) -> None:
         """Stop the pipeline and join all started threads."""
         self.stop_event.set()
+        with self.slot_cond:
+            self.slot_cond.notify_all()
         self.fetch_queue.put(None)
         self.inter_queue.put(None)
         self.bcast_queue.put(None)
@@ -652,21 +664,26 @@ class _PipelineStage:
                 break
 
             slot_id = task["slot_id"]
-            # A slot frees when apply acks it; poll the stop flag so a dead
-            # apply stage cannot park us here forever. Re-check after waking:
-            # a failing apply stage force-sets every slot event to unblock us,
-            # and reusing such a slot could overwrite bytes the worker is
-            # still reading.
-            while True:
-                if self.stop_event.is_set():
-                    raise RuntimeError("pipeline stopped while waiting for a free buffer slot")
-                if self.slot_available[slot_id].wait(timeout=1.0):
-                    if self.stop_event.is_set():
-                        raise RuntimeError("pipeline stopped before reusing a buffer slot")
-                    self.slot_available[slot_id].clear()
-                    break
-
             owner_rank = task["owner_rank"]
+            if self.ooo_bcast:
+                owner_local = owner_rank % self.local_world_size
+                if self.local_rank != owner_local:
+                    # Non-owner local ranks participate directly in _bcast_loop when announced.
+                    continue
+                with self.slot_cond:
+                    while self.slot_seq[slot_id] != task["idx"]:
+                        if self.stop_event.is_set():
+                            raise RuntimeError("pipeline stopped while waiting for slot_seq")
+                        self.slot_cond.wait(timeout=1.0)
+            else:
+                while True:
+                    if self.stop_event.is_set():
+                        raise RuntimeError("pipeline stopped while waiting for a free buffer slot")
+                    if self.slot_available[slot_id].wait(timeout=1.0):
+                        if self.stop_event.is_set():
+                            raise RuntimeError("pipeline stopped before reusing a buffer slot")
+                        self.slot_available[slot_id].clear()
+                        break
             size = task["size"]
             bucket_key = task["bucket_key"]
             slot_offset = slot_id * self.max_bucket_size
@@ -723,7 +740,11 @@ class _PipelineStage:
                     inter_elapsed = time.perf_counter() - t_inter
 
                 task["inter_bcast_time"] = inter_elapsed
-                self.bcast_queue.put(task)
+                if self.ooo_bcast:
+                    with self.inter_ready_lock:
+                        self.inter_ready[task["idx"]] = task
+                else:
+                    self.bcast_queue.put(task)
         except BaseException as e:  # noqa: BLE001 - surfaced via wait()
             logger.exception(f"[Rank {self.rank}] inter-node broadcast stage failed")
             self.errors.append(e)
@@ -745,14 +766,56 @@ class _PipelineStage:
             if self.stop_event.is_set():
                 self.apply_queue.put(None)
 
+    def _next_ooo_task(self, sched_send: torch.Tensor, sched_recv: torch.Tensor) -> dict[str, Any] | None:
+        while not self.stop_event.is_set():
+            cand = -1
+            with self.inter_ready_lock:
+                if self.inter_ready:
+                    cand = min(self.inter_ready.keys())
+            sched_send[0] = cand
+            dist.all_gather_into_tensor(sched_recv, sched_send, group=self.intra_group)
+            cands = sched_recv.tolist()
+            valid = [c for c in cands if c >= 0]
+            if not valid:
+                time.sleep(0.0002)
+                continue
+            chosen_idx = min(valid)
+            with self.inter_ready_lock:
+                task = self.inter_ready.pop(chosen_idx, None)
+            if task is None:
+                task = self.tasks_by_idx[chosen_idx]
+                task["inter_bcast_time"] = 0.0
+                task["skip_broadcast"] = False
+                slot_id = task["slot_id"]
+                with self.slot_cond:
+                    while self.slot_seq[slot_id] != chosen_idx:
+                        if self.stop_event.is_set():
+                            return None
+                        self.slot_cond.wait(timeout=1.0)
+            return task
+        return None
+
     def _bcast_loop(self) -> None:
         use_cpu_bcast = dist.get_backend() == "gloo"
+        remaining = self.num_buckets
+        sched_send = torch.empty(1, dtype=torch.int32, device=self.device) if self.ooo_bcast else None
+        sched_recv = torch.empty(self.local_world_size, dtype=torch.int32, device=self.device) if self.ooo_bcast else None
 
         while not self.stop_event.is_set():
-            task = self.bcast_queue.get()
-            if task is None:
-                self.apply_queue.put(None)
-                break
+            if self.ooo_bcast:
+                if remaining <= 0:
+                    self.apply_queue.put(None)
+                    break
+                task = self._next_ooo_task(sched_send, sched_recv)
+                if task is None:
+                    self.apply_queue.put(None)
+                    break
+                remaining -= 1
+            else:
+                task = self.bcast_queue.get()
+                if task is None:
+                    self.apply_queue.put(None)
+                    break
 
             owner_rank = task["owner_rank"]
             size = task["size"]
@@ -814,17 +877,20 @@ class _PipelineStage:
 
             idx = task["idx"]
 
-            # Store task and wait for our turn
-            with self.apply_lock:
-                self.apply_ready[idx] = task
-
-            # Process tasks in order
-            while True:
+            if self.ooo_bcast:
+                ready_batch = [task]
+            else:
                 with self.apply_lock:
-                    if self.next_apply_idx not in self.apply_ready:
-                        break
-                    current_task = self.apply_ready.pop(self.next_apply_idx)
-                    self.next_apply_idx += 1
+                    self.apply_ready[idx] = task
+                ready_batch = []
+                while True:
+                    with self.apply_lock:
+                        if self.next_apply_idx not in self.apply_ready:
+                            break
+                        ready_batch.append(self.apply_ready.pop(self.next_apply_idx))
+                        self.next_apply_idx += 1
+
+            for current_task in ready_batch:
 
                 items = current_task["items"]
                 slot_id = current_task["slot_id"]
@@ -843,11 +909,16 @@ class _PipelineStage:
                 apply_elapsed = time.perf_counter() - apply_start
 
                 # Release slot immediately after worker apply_stream Event sync (~3.6ms)
-                self.slot_available[slot_id].set()
+                if self.ooo_bcast:
+                    with self.slot_cond:
+                        self.slot_seq[slot_id] = current_task["idx"] + self.num_slots
+                        self.slot_cond.notify_all()
+                else:
+                    self.slot_available[slot_id].set()
 
                 self.profiler.record(
                     current_task["idx"],
-                    fetch_time=current_task["fetch_time"],
+                    fetch_time=current_task.get("fetch_time", 0.0),
                     bcast_time=current_task["bcast_time"],
                     apply_time=apply_elapsed,
                     size=current_task["size"],
@@ -1381,6 +1452,8 @@ def do_load(
             node_rank=node_rank,
             local_rank=local_rank,
             fast_ipc=use_fast_ipc,
+            ooo_bcast=use_hier,
+            num_buckets=len(buckets),
         )
         pipeline.start()
         logger.info(f"[Rank {rank}] Pipeline started, submitting {len(buckets)} buckets...")
